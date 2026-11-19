@@ -30,7 +30,7 @@ use matrix_sdk_base::deserialized_responses::TimelineEvent;
 use matrix_sdk_base::recent_emojis::RecentEmojisContent;
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, KnockedRoomBuilder, LeftRoomBuilder,
-    SyncResponseBuilder, User, event_factory::EventFactory, test_json,
+    SyncResponseBuilder, TestDevice, User, event_factory::EventFactory, test_json,
 };
 use percent_encoding::{AsciiSet, CONTROLS};
 use ruma::{
@@ -40,7 +40,9 @@ use ruma::{
         client::{
             discovery::get_capabilities::v3::Capabilities,
             receipt::create_receipt::v3::ReceiptType,
+            retention::{RoomIdOrAllRooms, get_retention_configuration::msc1763::RetentionLimits},
             room::Visibility,
+            session::login::v3::{DiscoveryInfo, HomeserverInfo, IdentityServerInfo},
             sync::sync_events::msc4186,
             threads::get_thread_subscriptions_changes::msc4308::{
                 ThreadSubscription, ThreadUnsubscription,
@@ -56,7 +58,10 @@ use ruma::{
         AnyGlobalAccountDataEventContent, AnyStateEvent, AnySyncTimelineEvent, AnyTimelineEvent,
         GlobalAccountDataEventType, MessageLikeEventType, RoomAccountDataEventType, StateEventType,
         receipt::ReceiptThread,
-        room::member::{MembershipState, RoomMemberEvent},
+        room::{
+            member::{MembershipState, RoomMemberEvent},
+            retention::RoomRetentionEventContent,
+        },
         tag::TagName,
     },
     media::Method,
@@ -1569,10 +1574,23 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, MediaConfigEndpoint)
     }
 
+    /// Create a prebuilt mock for the endpoint used to get the supported legacy
+    /// login types.
+    pub fn mock_get_login_types(&self) -> MockEndpoint<'_, GetLoginTypesEndpoint> {
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v3/login"));
+        self.mock_endpoint(mock, GetLoginTypesEndpoint)
+    }
+
     /// Create a prebuilt mock for the endpoint used to log into a session.
     pub fn mock_login(&self) -> MockEndpoint<'_, LoginEndpoint> {
         let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/login"));
         self.mock_endpoint(mock, LoginEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to register a new account.
+    pub fn mock_register(&self) -> MockEndpoint<'_, RegisterEndpoint> {
+        let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/register"));
+        self.mock_endpoint(mock, RegisterEndpoint)
     }
 
     /// Create a prebuilt mock for the endpoint used to list the devices of a
@@ -1891,6 +1909,63 @@ impl MatrixMockServer {
     ) -> MockEndpoint<'_, GetHomeserverCapabilitiesEndpoint> {
         let mock = Mock::given(method("GET")).and(path("/_matrix/client/v3/capabilities"));
         self.mock_endpoint(mock, GetHomeserverCapabilitiesEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to get the message
+    /// retention configuration of the homeserver
+    /// ([MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use std::{collections::BTreeMap, time::Duration};
+    ///
+    /// use matrix_sdk::{
+    ///     ruma::{
+    ///         api::client::retention::{
+    ///             RoomIdOrAllRooms,
+    ///             get_retention_configuration::msc1763::{
+    ///                 LifetimeLimits, RetentionLimits,
+    ///             },
+    ///         },
+    ///         events::room::retention::RoomRetentionEventContent,
+    ///     },
+    ///     test_utils::mocks::MatrixMockServer,
+    /// };
+    ///
+    /// let mock_server = MatrixMockServer::new().await;
+    /// let client = mock_server.client_builder().build().await;
+    ///
+    /// let one_day = Duration::from_secs(24 * 60 * 60);
+    ///
+    /// mock_server
+    ///     .mock_get_retention_configuration()
+    ///     .ok(
+    ///         BTreeMap::from([(
+    ///             RoomIdOrAllRooms::AllRooms,
+    ///             RoomRetentionEventContent::new().at_most(one_day).unwrap(),
+    ///         )]),
+    ///         RetentionLimits::new(
+    ///             None,
+    ///             LifetimeLimits::from_range(..=one_day * 7),
+    ///         ),
+    ///     )
+    ///     .mock_once()
+    ///     .mount()
+    ///     .await;
+    ///
+    /// let config = client.fetch_retention_configuration().await?;
+    /// assert_eq!(config.policies.len(), 1);
+    /// assert_eq!(config.limits.max_lifetime.unwrap().max(), Some(one_day * 7));
+    /// # anyhow::Ok(()) });
+    /// ```
+    pub fn mock_get_retention_configuration(
+        &self,
+    ) -> MockEndpoint<'_, GetRetentionConfigurationEndpoint> {
+        let mock = Mock::given(method("GET"))
+            .and(path("/_matrix/client/unstable/org.matrix.msc1763/retention/configuration"));
+        self.mock_endpoint(mock, GetRetentionConfigurationEndpoint).expect_default_access_token()
     }
 
     /// Create a prebuilt mock for the endpoint used to deactivate an account
@@ -4829,13 +4904,29 @@ impl<'a> MockEndpoint<'a, MediaConfigEndpoint> {
     }
 }
 
+/// A prebuilt mock for the `GET /_matrix/client/v3/login` endpoint.
+pub struct GetLoginTypesEndpoint;
+
+impl<'a> MockEndpoint<'a, GetLoginTypesEndpoint> {
+    /// Returns a successful response supporting password and SSO login.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "flows": [
+                { "type": "m.login.password" },
+                { "type": "m.login.sso" },
+                { "type": "m.login.token" },
+            ],
+        }))
+    }
+}
+
 /// A prebuilt mock for `POST /login` requests.
 pub struct LoginEndpoint;
 
 impl<'a> MockEndpoint<'a, LoginEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.ok_json(&*test_json::LOGIN)
+        self.ok_with(LoginResponseTemplate200::with_default_fields())
     }
 
     /// Returns a given response on POST /login requests
@@ -4895,48 +4986,32 @@ impl<'a> MockEndpoint<'a, LoginEndpoint> {
     /// }
     /// ```
     pub fn ok_with(self, response: LoginResponseTemplate200) -> MatrixMock<'a> {
-        self.ok_json(json!({
-            "access_token": response.access_token,
-            "device_id": response.device_id,
-            "user_id": response.user_id,
-            "expires_in": response.expires_in.map(|duration| { duration.as_millis() }),
-            "refresh_token": response.refresh_token,
-            "well_known": response.well_known.map(|vals| {
-                json!({
-                    "m.homeserver": {
-                        "base_url": vals.homeserver_url
-                    },
-                    "m.identity_server": vals.identity_url.map(|url| {
-                        json!({
-                            "base_url": url
-                        })
-                    })
-                })
+        self.ok_json(response)
+    }
+
+    /// Returns a `M_FORBIDDEN` error response.
+    pub fn error_forbidden(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            403,
+            json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "Invalid password",
             }),
-        }))
+        )
     }
 }
 
-#[derive(Default)]
-struct LoginResponseWellKnown {
-    /// Required if well_known is used: The base URL for the homeserver for
-    /// client-server connections.
-    homeserver_url: String,
-
-    /// Required if well_known and m.identity_server are used: The base URL for
-    /// the identity server for client-server connections.
-    identity_url: Option<String>,
-}
-
 /// A response to a [`LoginEndpoint`] query with status code 200.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct LoginResponseTemplate200 {
     /// Required: An access token for the account. This access token can then be
     /// used to authorize other requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
     access_token: Option<String>,
 
     /// Required: ID of the logged-in device. Will be the same as the
     /// corresponding parameter in the request, if one was specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
     device_id: Option<OwnedDeviceId>,
 
     /// The lifetime of the access token, in milliseconds. Once the access token
@@ -4944,21 +5019,29 @@ pub struct LoginResponseTemplate200 {
     /// refresh token. If no refresh token is provided, the client will need to
     /// re-log in to obtain a new access token. If not given, the client can
     /// assume that the access token will not expire.
+    #[serde(
+        rename = "expires_in_ms",
+        with = "ruma::serde::duration::opt_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
     expires_in: Option<Duration>,
 
     /// A refresh token for the account. This token can be used to obtain a new
     /// access token when it expires by calling the /refresh endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
     refresh_token: Option<String>,
 
     /// Required: The fully-qualified Matrix ID for the account.
+    #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<OwnedUserId>,
 
     /// Optional client configuration provided by the server.
-    well_known: Option<LoginResponseWellKnown>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    well_known: Option<DiscoveryInfo>,
 }
 
 impl LoginResponseTemplate200 {
-    /// Constructor for empty response
+    /// Constructor for a response with the given minimal expected fields.
     pub fn new<T1: Into<OwnedDeviceId>, T2: Into<OwnedUserId>>(
         access_token: &str,
         device_id: T1,
@@ -4968,6 +5051,17 @@ impl LoginResponseTemplate200 {
             access_token: Some(access_token.to_owned()),
             device_id: Some(device_id.into()),
             user_id: Some(user_id.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Constructor for a response with default values for the minimal expected
+    /// fields.
+    pub fn with_default_fields() -> Self {
+        Self {
+            access_token: Some("1234".to_owned()),
+            device_id: Some(TestDevice::Default.into()),
+            user_id: Some(User::Default.into()),
             ..Default::default()
         }
     }
@@ -4987,8 +5081,35 @@ impl LoginResponseTemplate200 {
     /// sets well_known which takes a homeserver_url and an optional
     /// identity_url
     pub fn well_known(mut self, homeserver_url: String, identity_url: Option<String>) -> Self {
-        self.well_known = Some(LoginResponseWellKnown { homeserver_url, identity_url });
+        let mut well_known = DiscoveryInfo::new(HomeserverInfo::new(homeserver_url));
+        well_known.identity_server = identity_url.map(IdentityServerInfo::new);
+        self.well_known = Some(well_known);
         self
+    }
+}
+
+/// A prebuilt mock for the `POST /_matrix/client/v3/register` endpoint.
+pub struct RegisterEndpoint;
+
+impl<'a> MockEndpoint<'a, RegisterEndpoint> {
+    /// Returns a successful default response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": "1234",
+            "device_id": TestDevice::Default,
+            "user_id": User::Default,
+        }))
+    }
+
+    /// Returns a `M_FORBIDDEN` error response.
+    pub fn error_forbidden(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            403,
+            json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "Invalid password",
+            }),
+        )
     }
 }
 
@@ -5784,6 +5905,33 @@ impl<'a> MockEndpoint<'a, GetHomeserverCapabilitiesEndpoint> {
     pub fn ok_with_capabilities(self, capabilities: Capabilities) -> MatrixMock<'a> {
         self.ok_json(json!({
             "capabilities": capabilities,
+        }))
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/unstable/org.matrix.msc1763/retention/configuration`.
+pub struct GetRetentionConfigurationEndpoint;
+
+impl<'a> MockEndpoint<'a, GetRetentionConfigurationEndpoint> {
+    /// Returns a successful response without any policies or limits.
+    pub fn ok_empty(self) -> MatrixMock<'a> {
+        self.ok(BTreeMap::new(), RetentionLimits::default())
+    }
+
+    /// Returns a successful response with the given policies and limits.
+    ///
+    /// `policies` maps a room ID (or all rooms) to its retention policy, and
+    /// `limits` are the limits to apply to the policies defined in
+    /// `m.room.retention` state events.
+    pub fn ok(
+        self,
+        policies: BTreeMap<RoomIdOrAllRooms, RoomRetentionEventContent>,
+        limits: RetentionLimits,
+    ) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "policies": policies,
+            "limits": limits,
         }))
     }
 }
