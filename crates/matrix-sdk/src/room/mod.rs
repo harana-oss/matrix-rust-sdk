@@ -4370,11 +4370,7 @@ impl Room {
         can_refresh_global_configuration: bool,
     ) -> Result<Option<RoomRetentionEventContent>> {
         let config = if can_refresh_global_configuration {
-            match self.client.retention_configuration().await {
-                Ok(config) => Some(config),
-                Err(e) if e.is_endpoint_not_implemented() => None,
-                Err(e) => return Err(e.into()),
-            }
+            self.client.retention_configuration().await?
         } else {
             self.client.inner.caches.retention_configuration.get().map(|config| config.into_data())
         };
@@ -5826,7 +5822,8 @@ mod tests {
 
     #[async_test]
     async fn test_subscribe_to_effective_retention() {
-        use futures_util::pin_mut;
+        use std::pin::pin;
+
         use stream_assert::assert_pending;
 
         use crate::assert_next_matches_with_timeout;
@@ -5837,7 +5834,7 @@ mod tests {
         let f = EventFactory::new().sender(user_id!("@alice:b.c"));
 
         let stream = room.subscribe_to_effective_retention();
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         // The server configuration was never fetched.
         assert_next_matches_with_timeout!(stream, None);
