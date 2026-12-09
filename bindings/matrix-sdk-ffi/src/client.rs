@@ -29,9 +29,10 @@ use matrix_sdk::media::MediaFileHandle as SdkMediaFileHandle;
 pub use matrix_sdk::sliding_sync::Version as SdkSlidingSyncVersion;
 use matrix_sdk::{
     Account, AuthApi, AuthSession, Client as MatrixClient, Error, SessionChange, SessionTokens,
-    ToDeviceMessage as SdkToDeviceMessage,
+    Subscriber, ToDeviceMessage as SdkToDeviceMessage,
     authentication::oauth::{
         ClientId, OAuthAuthorizationData, OAuthError as SdkOAuthError, OAuthSession,
+        qrcode::QrCodeLoginSupport,
     },
     deserialized_responses::RawAnySyncOrStrippedTimelineEvent,
     event_cache::SearchBackfillStrategy,
@@ -45,6 +46,8 @@ use matrix_sdk::{
         api::client::{
             account::request_openid_token,
             discovery::get_authorization_server_metadata::v1::Prompt as RumaOAuthPrompt,
+            membership::get_mutual_rooms,
+            presence::get_presence,
             push::{EmailPusherData, PusherIds, PusherInit, PusherKind as RumaPusherKind},
             retention::{RoomIdOrAllRooms, get_retention_configuration},
             room::{Visibility, create_room},
@@ -258,6 +261,21 @@ pub trait ClientSessionDelegate: SyncOutsideWasm + SendOutsideWasm {
 #[matrix_sdk_ffi_macros::export(callback_interface)]
 pub trait ProgressWatcher: SyncOutsideWasm + SendOutsideWasm {
     fn transmission_progress(&self, progress: TransmissionProgress);
+}
+
+impl dyn ProgressWatcher {
+    /// Spawn an async task to forward updates from a `SharedObservable` to this
+    /// watcher.
+    fn spawn_progress_forwarding_task(
+        self: Box<dyn ProgressWatcher>,
+        mut subscriber: Subscriber<matrix_sdk::TransmissionProgress>,
+    ) {
+        get_runtime_handle().spawn(async move {
+            while let Some(progress) = subscriber.next().await {
+                self.transmission_progress(progress.into());
+            }
+        });
+    }
 }
 
 /// A listener to the global (client-wide) update reporter of the send queue.
@@ -517,10 +535,16 @@ impl Client {
         let session_verification_controller: Arc<
             tokio::sync::RwLock<Option<SessionVerificationController>>,
         > = Default::default();
-        let controller = session_verification_controller.clone();
+        // The event handlers are owned by the SDK client, and the controller
+        // holds on to the SDK client too: they must only hold a weak
+        // reference to the controller, or the SDK client would never be
+        // dropped.
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(
             move |event: ToDeviceKeyVerificationRequestEvent| async move {
-                if let Some(session_verification_controller) = &*controller.clone().read().await {
+                let Some(controller) = controller.upgrade() else { return };
+
+                if let Some(session_verification_controller) = &*controller.read().await {
                     session_verification_controller
                         .process_incoming_verification_request(
                             &event.sender,
@@ -531,10 +555,12 @@ impl Client {
             },
         );
 
-        let controller = session_verification_controller.clone();
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(move |event: OriginalSyncRoomMessageEvent| async move {
+            let Some(controller) = controller.upgrade() else { return };
+
             if let MessageType::VerificationRequest(_) = &event.content.msgtype
-                && let Some(session_verification_controller) = &*controller.clone().read().await
+                && let Some(session_verification_controller) = &*controller.read().await
             {
                 session_verification_controller
                     .process_incoming_verification_request(&event.sender, event.event_id)
@@ -1253,26 +1279,25 @@ impl Client {
         mime_type: String,
         use_cache: bool,
         temp_dir: Option<String>,
+        progress_watcher: Option<Box<dyn ProgressWatcher>>,
     ) -> Result<Arc<MediaFileHandle>, ClientError> {
         #[cfg(not(target_family = "wasm"))]
         {
             let source = (*media_source).clone();
             let mime_type: mime::Mime = mime_type.parse()?;
 
-            let handle = self
-                .inner
-                .media()
-                .get_media_file(
-                    &MediaRequestParameters {
-                        source: source.media_source,
-                        format: MediaFormat::File,
-                    },
-                    filename,
-                    &mime_type,
-                    use_cache,
-                    temp_dir,
-                )
-                .await?;
+            let media = self.inner.media();
+            let params =
+                MediaRequestParameters { source: source.media_source, format: MediaFormat::File };
+            let mut request =
+                media.get_media_file(&params, filename, &mime_type, use_cache, temp_dir);
+
+            if let Some(progress_watcher) = progress_watcher {
+                let subscriber = request.subscribe_to_recv_progress();
+                progress_watcher.spawn_progress_forwarding_task(subscriber);
+            }
+
+            let handle = request.await?;
 
             Ok(Arc::new(MediaFileHandle::new(handle)))
         }
@@ -1338,6 +1363,12 @@ impl Client {
         immediate: bool,
     ) -> Result<(), ClientError> {
         Ok(self.inner.set_presence(presence.into(), None, immediate).await?)
+    }
+
+    /// Fetch the presence of a user from the homeserver.
+    pub async fn fetch_presence(&self, user_id: String) -> Result<PresenceInfo, ClientError> {
+        let user_id = <&UserId>::try_from(user_id.as_str())?;
+        Ok(self.inner.fetch_presence(user_id).await?.into())
     }
 
     /// Sets the [ClientDelegate] which will inform about authentication errors.
@@ -1575,15 +1606,11 @@ impl Client {
         progress_watcher: Option<Box<dyn ProgressWatcher>>,
     ) -> Result<String, ClientError> {
         let mime_type: mime::Mime = mime_type.parse().context("Parsing mime type")?;
-        let request = self.inner.media().upload(&mime_type, data, None);
+        let mut request = self.inner.media().upload(&mime_type, data, None);
 
         if let Some(progress_watcher) = progress_watcher {
-            let mut subscriber = request.subscribe_to_send_progress();
-            get_runtime_handle().spawn(async move {
-                while let Some(progress) = subscriber.next().await {
-                    progress_watcher.transmission_progress(progress.into());
-                }
-            });
+            let subscriber = request.subscribe_to_send_progress();
+            progress_watcher.spawn_progress_forwarding_task(subscriber);
         }
 
         let response = request.await?;
@@ -1594,15 +1621,21 @@ impl Client {
     pub async fn get_media_content(
         &self,
         media_source: Arc<MediaSource>,
+        progress_watcher: Option<Box<dyn ProgressWatcher>>,
     ) -> Result<Vec<u8>, ClientError> {
         let source = (*media_source).clone().media_source;
 
         debug!(?source, "requesting media file");
-        Ok(self
-            .inner
-            .media()
-            .get_media_content(&MediaRequestParameters { source, format: MediaFormat::File }, true)
-            .await?)
+        let params = MediaRequestParameters { source, format: MediaFormat::File };
+        let media = self.inner.media();
+        let mut request = media.get_media_content(&params, true);
+
+        if let Some(progress_watcher) = progress_watcher {
+            let subscriber = request.subscribe_to_recv_progress();
+            progress_watcher.spawn_progress_forwarding_task(subscriber);
+        }
+
+        Ok(request.await?)
     }
 
     #[uniffi::method(default(animated = false))]
@@ -2045,6 +2078,26 @@ impl Client {
         Ok(())
     }
 
+    pub async fn report_user(&self, user_id: String, reason: String) -> Result<(), ClientError> {
+        let user_id = UserId::parse(user_id)?;
+        self.inner.report_user(&user_id, reason).await?;
+        Ok(())
+    }
+
+    /// Gets the rooms the current user shares with `user_id`.
+    ///
+    /// Pass the `next_batch` of a previous result as `from` to get the next
+    /// batch, or `None` for the first one.
+    pub async fn get_mutual_rooms(
+        &self,
+        user_id: String,
+        from: Option<String>,
+    ) -> Result<MutualRooms, ClientError> {
+        let user_id = UserId::parse(user_id)?;
+        let response = self.inner.get_mutual_rooms(&user_id, from.as_deref()).await?;
+        Ok(response.into())
+    }
+
     pub fn subscribe_to_ignored_users(
         &self,
         listener: Box<dyn IgnoredUsersListener>,
@@ -2365,6 +2418,22 @@ impl Client {
         Ok(report_room::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
     }
 
+    /// Checks if the server supports the report user API.
+    pub async fn is_report_user_api_supported(&self) -> Result<bool, ClientError> {
+        use ruma::api::{Metadata, client::reporting::report_user};
+
+        let supported_versions = self.inner.supported_versions().await?;
+        Ok(report_user::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
+    }
+
+    /// Checks if the server supports the mutual rooms API.
+    pub async fn is_mutual_rooms_api_supported(&self) -> Result<bool, ClientError> {
+        use ruma::api::Metadata;
+
+        let supported_versions = self.inner.supported_versions().await?;
+        Ok(get_mutual_rooms::v1::Request::PATH_BUILDER.is_supported(&supported_versions))
+    }
+
     /// Checks if the server supports the LiveKit RTC focus for placing calls.
     ///
     /// Transports are discovered through the authenticated
@@ -2496,10 +2565,56 @@ impl Client {
         self.inner.tile_server().await
     }
 
-    /// Checks if the server supports login using a QR code.
-    pub async fn is_login_with_qr_code_supported(&self) -> Result<bool, ClientError> {
-        Ok(matches!(self.inner.auth_api(), Some(AuthApi::OAuth(_)))
-            && self.inner.unstable_features().await?.contains(&ruma::api::FeatureFlag::Msc4108))
+    /// Checks which modes of QR code login this client supports to log in.
+    ///
+    /// This is meant for a new client that isn't logged in yet. For an
+    /// existing client that wants to grant a login to a new client, use
+    /// [`Client::check_qr_grant_login_support()`] instead.
+    ///
+    /// Call this before offering to log in with a QR code, to only offer the
+    /// supported modes to the user.
+    ///
+    /// Scanning a QR code is always supported, so this never returns
+    /// [`QrCodeLoginSupport::Unsupported`]. Generating a QR code is supported
+    /// if the homeserver supports creating rendezvous sessions.
+    ///
+    /// Returns an error if the support can't be fetched from the homeserver,
+    /// so that it can be retried later.
+    pub async fn check_qr_login_support(&self) -> Result<QrCodeLoginSupport, ClientError> {
+        Ok(self.inner.oauth().check_qr_login_support().await?)
+    }
+
+    /// Checks which modes of QR code login this client supports to grant a
+    /// login to a new client.
+    ///
+    /// This is meant for an existing client that is logged in. For a new
+    /// client that wants to log in, use
+    /// [`Client::check_qr_login_support()`] instead.
+    ///
+    /// Call this before offering to grant a login with a QR code, to only offer
+    /// the supported modes to the user. For example, this avoids the
+    /// [`HumanQrGrantLoginError::UnsupportedProtocol`] error when the
+    /// authorization server doesn't support the device authorization grant.
+    ///
+    /// This returns [`QrCodeLoginSupport::Unsupported`] unless OAuth 2.0 was
+    /// used to log in this client and the authorization server supports the
+    /// device authorization grant. Otherwise, scanning a QR code is supported,
+    /// and generating a QR code is supported if the homeserver supports
+    /// creating rendezvous sessions.
+    ///
+    /// Returns an error if the support can't be fetched from the servers, so
+    /// that it can be retried later.
+    ///
+    /// Granting a login also requires this device to have the private
+    /// cross-signing keys, which is usually the case once it is verified. This
+    /// isn't checked here, because it can change when this device is verified.
+    /// Otherwise, granting a login fails with
+    /// [`HumanQrGrantLoginError::MissingSecretsBackup`].
+    ///
+    /// [`HumanQrGrantLoginError::MissingSecretsBackup`]: crate::qr_code::HumanQrGrantLoginError::MissingSecretsBackup
+    /// [`HumanQrGrantLoginError::UnsupportedProtocol`]: crate::qr_code::HumanQrGrantLoginError::UnsupportedProtocol
+    pub async fn check_qr_grant_login_support(&self) -> Result<QrCodeLoginSupport, ClientError> {
+        Ok(self.inner.oauth().check_qr_grant_login_support().await?)
     }
 
     /// Get server vendor information from the federation API.
@@ -3247,6 +3362,49 @@ impl From<search_users::v3::Response> for SearchUsersResults {
     fn from(value: search_users::v3::Response) -> Self {
         let results: Vec<UserProfile> = value.results.iter().map(UserProfile::from).collect();
         SearchUsersResults { results, limited: value.limited }
+    }
+}
+
+/// A batch of the rooms the current user shares with another user.
+#[derive(uniffi::Record)]
+pub struct MutualRooms {
+    /// The total number of shared rooms, across all batches.
+    pub count: u64,
+    /// The IDs of the shared rooms in this batch.
+    pub joined: Vec<String>,
+    /// The token to pass as `from` to get the next batch, if there is one.
+    pub next_batch: Option<String>,
+}
+
+impl From<get_mutual_rooms::v1::Response> for MutualRooms {
+    fn from(value: get_mutual_rooms::v1::Response) -> Self {
+        let joined = value.joined.iter().map(ToString::to_string).collect();
+        MutualRooms { count: value.count.into(), joined, next_batch: value.next_batch }
+    }
+}
+
+/// A user's presence, as reported by the homeserver.
+#[derive(uniffi::Record)]
+pub struct PresenceInfo {
+    pub presence: PresenceState,
+    /// The user's status message, if they set one.
+    pub status_msg: Option<String>,
+    /// Whether the user is currently active.
+    pub currently_active: Option<bool>,
+    /// How long ago, in milliseconds, the user last performed an action.
+    pub last_active_ago_ms: Option<u64>,
+}
+
+impl From<get_presence::v3::Response> for PresenceInfo {
+    fn from(response: get_presence::v3::Response) -> Self {
+        Self {
+            presence: response.presence.into(),
+            status_msg: response.status_msg,
+            currently_active: response.currently_active,
+            last_active_ago_ms: response
+                .last_active_ago
+                .map(|ago| ago.as_millis().try_into().unwrap_or(u64::MAX)),
+        }
     }
 }
 
@@ -4224,6 +4382,31 @@ pub struct ExtendedProfileFields {
     pub disallowed: Vec<String>,
 }
 
+/// Deprecated methods of [`Client`], in their own module so that UniFFI can use
+/// them without allowing deprecated items in the whole `client` module.
+mod deprecated {
+    // Allow UniFFI to use methods marked as `#[deprecated]`.
+    #![allow(deprecated)]
+
+    use super::{Client, ClientError};
+
+    #[matrix_sdk_ffi_macros::export]
+    impl Client {
+        /// Checks if this client can grant a login to a new client by
+        /// generating a QR code.
+        ///
+        /// This is only meant for an existing client that is logged in,
+        /// despite its name. It is equivalent to checking whether
+        /// [`Client::check_qr_grant_login_support()`] returns
+        /// `QrCodeLoginSupport::ScanAndGenerate`.
+        #[deprecated = "Use `Client::check_qr_grant_login_support()` or \
+                        `Client::check_qr_login_support()` instead"]
+        pub async fn is_login_with_qr_code_supported(&self) -> Result<bool, ClientError> {
+            Ok(self.check_qr_grant_login_support().await?.can_generate())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -4355,6 +4538,38 @@ mod tests {
         std::thread::spawn(move || drop(ffi_client))
             .join()
             .expect("Client::drop panicked on a non-tokio thread");
+    }
+
+    /// The event handlers registered by `Client::new` must not keep the
+    /// session verification controller alive: the controller holds the SDK
+    /// client, which owns the event handlers, so that would be a reference
+    /// cycle, and the SDK client would never be dropped.
+    #[tokio::test]
+    async fn test_event_handlers_dont_keep_the_session_verification_controller_alive() {
+        use std::sync::Arc;
+
+        use matrix_sdk::{Client, config::RequestConfig};
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let sdk_client = Client::builder()
+            .homeserver_url("https://example.com")
+            .request_config(RequestConfig::new().disable_retry())
+            .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            .build()
+            .await
+            .unwrap();
+
+        let ffi_client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
+        let controller_cache = Arc::downgrade(&ffi_client.session_verification_controller);
+
+        drop(ffi_client);
+
+        // The SDK client is still alive, and so are its event handlers, but
+        // they don't keep the controller cache alive anymore.
+        assert!(
+            controller_cache.upgrade().is_none(),
+            "the event handlers should only hold a weak reference to the controller"
+        );
     }
 
     #[cfg(feature = "sqlite")]
@@ -4512,5 +4727,180 @@ mod tests {
         assert_let!(RtcTransport::Custom { transport_type, data } = RtcTransport::from(&custom));
         assert_eq!(transport_type, "com.example.custom");
         assert_eq!(data, r#"{"endpoint":"https://example.com"}"#);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn ffi_client_with_version(
+        server: &matrix_sdk::test_utils::mocks::MatrixMockServer,
+        version: ruma::api::MatrixVersion,
+    ) -> super::Client {
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let sdk_client = server
+            .client_builder()
+            .server_versions(vec![version])
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+
+        super::Client::new(sdk_client, None, None, None).await.unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_report_user_api_supported_before_matrix_1_14() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_13).await;
+
+        assert_let!(Ok(supported) = client.is_report_user_api_supported().await);
+        assert!(!supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_report_user_api_supported_from_matrix_1_14() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        assert_let!(Ok(supported) = client.is_report_user_api_supported().await);
+        assert!(supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_report_user() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        server.mock_report_user().with_reason("spam").ok().expect(1).mount().await;
+
+        client.report_user("@spammer:example.org".to_owned(), "spam".to_owned()).await.unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_report_user_with_invalid_user_id() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        server.mock_report_user().ok().expect(0).mount().await;
+
+        assert!(client.report_user("not a user id".to_owned(), String::new()).await.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_get_mutual_rooms() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::{api::MatrixVersion, owned_room_id, user_id};
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_19).await;
+
+        server
+            .mock_get_mutual_rooms()
+            .match_user_id(user_id!("@alice:example.org"))
+            .match_from("from_token")
+            .ok(2, vec![owned_room_id!("!a:example.org")], Some("next_batch_token"))
+            .expect(1)
+            .mount()
+            .await;
+
+        let mutual_rooms = client
+            .get_mutual_rooms("@alice:example.org".to_owned(), Some("from_token".to_owned()))
+            .await
+            .unwrap();
+
+        assert_eq!(mutual_rooms.count, 2);
+        assert_eq!(mutual_rooms.joined, vec!["!a:example.org".to_owned()]);
+        assert_eq!(mutual_rooms.next_batch.as_deref(), Some("next_batch_token"));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_get_mutual_rooms_with_invalid_user_id() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_19).await;
+
+        server.mock_get_mutual_rooms().ok(0, vec![], None).expect(0).mount().await;
+
+        assert!(client.get_mutual_rooms("not a user id".to_owned(), None).await.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_mutual_rooms_api_supported_before_matrix_1_19() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_18).await;
+
+        assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
+        assert!(!supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_mutual_rooms_api_supported_from_matrix_1_19() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_19).await;
+
+        assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
+        assert!(supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_mutual_rooms_api_supported_with_stable_feature_flag() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use ruma::api::FeatureFlag;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        server
+            .mock_versions()
+            .with_feature(FeatureFlag::Msc2666Stable.as_str(), true)
+            .ok()
+            .mount()
+            .await;
+
+        let sdk_client = server
+            .client_builder()
+            .no_server_versions()
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+        let client = super::Client::new(sdk_client, None, None, None).await.unwrap();
+
+        assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
+        assert!(supported);
     }
 }
